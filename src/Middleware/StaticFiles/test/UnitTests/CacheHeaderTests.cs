@@ -69,6 +69,21 @@ public class CacheHeaderTests
 
     [Theory]
     [MemberData(nameof(SupportedMethods))]
+    public async Task IfMatchShouldReturn412ForWeakETagOfMatchingResource(HttpMethod method)
+    {
+        using var host = await StaticFilesTestServer.Create(app => app.UseFileServer());
+        using var server = host.GetTestServer();
+        HttpResponseMessage original = await server.CreateClient().GetAsync("http://localhost/SubFolder/extra.xml");
+
+        // If-Match uses strong comparison (RFC 9110 section 13.1.1), so W/"x" never matches.
+        var req = new HttpRequestMessage(method, "http://localhost/SubFolder/extra.xml");
+        req.Headers.Add("If-Match", "W/" + original.Headers.ETag.Tag);
+        HttpResponseMessage resp = await server.CreateClient().SendAsync(req);
+        Assert.Equal(HttpStatusCode.PreconditionFailed, resp.StatusCode);
+    }
+
+    [Theory]
+    [MemberData(nameof(SupportedMethods))]
     public async Task IfMatchShouldBeServedForAsterisk(HttpMethod method)
     {
         using var host = await StaticFilesTestServer.Create(app => app.UseFileServer());
@@ -115,6 +130,21 @@ public class CacheHeaderTests
 
         var req2 = new HttpRequestMessage(method, "http://localhost/SubFolder/extra.xml");
         req2.Headers.Add("If-None-Match", resp1.Headers.ETag.ToString());
+        HttpResponseMessage resp2 = await server.CreateClient().SendAsync(req2);
+        Assert.Equal(HttpStatusCode.NotModified, resp2.StatusCode);
+    }
+
+    [Theory]
+    [MemberData(nameof(SupportedMethods))]
+    public async Task IfNoneMatchShouldReturn304ForWeakETagOfMatchingResource(HttpMethod method)
+    {
+        using var host = await StaticFilesTestServer.Create(app => app.UseFileServer());
+        using var server = host.GetTestServer();
+        HttpResponseMessage resp1 = await server.CreateClient().GetAsync("http://localhost/SubFolder/extra.xml");
+
+        // If-None-Match uses weak comparison (RFC 9110 section 13.1.2), so W/"x" matches "x".
+        var req2 = new HttpRequestMessage(method, "http://localhost/SubFolder/extra.xml");
+        req2.Headers.Add("If-None-Match", "W/" + resp1.Headers.ETag.Tag);
         HttpResponseMessage resp2 = await server.CreateClient().SendAsync(req2);
         Assert.Equal(HttpStatusCode.NotModified, resp2.StatusCode);
     }
