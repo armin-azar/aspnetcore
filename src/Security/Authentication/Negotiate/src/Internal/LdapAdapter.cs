@@ -81,7 +81,6 @@ internal static partial class LdapAdapter
         }
 
         var distinguishedName = settings.Domain.Split('.').Select(name => $"dc={name}").Aggregate((a, b) => $"{a},{b}");
-        var retrievedClaims = new List<string>();
 
         var filter = $"(&(objectClass=user)(sAMAccountName={EscapeLdapFilterValue(userAccountName)}))"; // This is using ldap search query language, it is looking on the server for someUser
         var searchRequest = new SearchRequest(distinguishedName, filter, SearchScope.Subtree);
@@ -103,16 +102,36 @@ internal static partial class LdapAdapter
 
             var userFound = searchResponse.Entries[0]; //Get the object that was found on ldap
 
-            // Verify the objectSid from the LDAP entry matches the SID of the Kerberos-authenticated principal
-            var ldapObjectSidAttr = userFound.Attributes["objectSid"];
-            var ldapObjectSidBytes = ldapObjectSidAttr?.Count > 0 ? (byte[])ldapObjectSidAttr[0] : null;
-            if (!VerifyLdapSidMatchesKerberosPrincipal(ldapObjectSidBytes, identitySid, user, logger, RequirePrimarySidClaim))
-            {
-                return;
-            }
+            AddClaimsFromUserEntry(settings, identity, userFound, user, identitySid, cacheKey, distinguishedName, logger);
+        }
+        else if (logger.IsEnabled(LogLevel.Warning))
+        {
+            logger.LogWarning($"No response received for query: {filter} with distinguished name: {distinguishedName}");
+        }
+    }
 
-            var memberof = userFound.Attributes["memberof"]; // You can access ldap Attributes with Attributes property
+    // internal for testing
+    internal static void AddClaimsFromUserEntry(LdapSettings settings, ClaimsIdentity identity, SearchResultEntry userFound, string user, string? identitySid, object cacheKey, string distinguishedName, ILogger logger)
+    {
+        Debug.Assert(settings.ClaimsCache != null);
+        Debug.Assert(settings.LdapConnection != null);
 
+        var retrievedClaims = new List<string>();
+
+        // Verify the objectSid from the LDAP entry matches the SID of the Kerberos-authenticated principal
+        var ldapObjectSidAttr = userFound.Attributes["objectSid"];
+        var ldapObjectSidBytes = ldapObjectSidAttr?.Count > 0 ? (byte[])ldapObjectSidAttr[0] : null;
+        if (!VerifyLdapSidMatchesKerberosPrincipal(ldapObjectSidBytes, identitySid, user, logger, RequirePrimarySidClaim))
+        {
+            return;
+        }
+
+        var memberof = userFound.Attributes["memberof"]; // You can access ldap Attributes with Attributes property
+
+        // The memberOf attribute is absent when the user belongs to no groups other than its primary group
+        // (or the bind account cannot read it). That user simply has no group claims.
+        if (memberof != null)
+        {
             foreach (var group in memberof)
             {
                 // Example distinguished name: CN=TestGroup,DC=KERB,DC=local
@@ -123,25 +142,21 @@ internal static partial class LdapAdapter
                 // check applies to directly held groups too.
                 GetGroups(settings.LdapConnection, identity, distinguishedName, groupDN, groupCN, logger, retrievedClaims, new HashSet<string>(), AllowNonSecurityEnabledGroupClaims, !settings.IgnoreNestedGroups);
             }
-
-            var entrySize = user.Length * 2; //Approximate the size of stored key in memory cache.
-            foreach (var claim in retrievedClaims)
-            {
-                identity.AddClaim(new Claim(identity.RoleClaimType, claim));
-                entrySize += claim.Length * 2; //Approximate the size of stored value in memory cache.
-            }
-
-            settings.ClaimsCache.Set(cacheKey,
-                retrievedClaims,
-                new MemoryCacheEntryOptions()
-                    .SetSize(entrySize)
-                    .SetSlidingExpiration(settings.ClaimsCacheSlidingExpiration)
-                    .SetAbsoluteExpiration(settings.ClaimsCacheAbsoluteExpiration));
         }
-        else if (logger.IsEnabled(LogLevel.Warning))
+
+        var entrySize = user.Length * 2; //Approximate the size of stored key in memory cache.
+        foreach (var claim in retrievedClaims)
         {
-            logger.LogWarning($"No response received for query: {filter} with distinguished name: {distinguishedName}");
+            identity.AddClaim(new Claim(identity.RoleClaimType, claim));
+            entrySize += claim.Length * 2; //Approximate the size of stored value in memory cache.
         }
+
+        settings.ClaimsCache.Set(cacheKey,
+            retrievedClaims,
+            new MemoryCacheEntryOptions()
+                .SetSize(entrySize)
+                .SetSlidingExpiration(settings.ClaimsCacheSlidingExpiration)
+                .SetAbsoluteExpiration(settings.ClaimsCacheAbsoluteExpiration));
     }
 
     private static void GetGroups(LdapConnection connection, ClaimsIdentity principal, string distinguishedName, string groupDN, string groupCN, ILogger logger, IList<string> retrievedClaims, HashSet<string> processedGroups, bool allowNonSecurityEnabledGroupClaims, bool resolveNestedGroups)

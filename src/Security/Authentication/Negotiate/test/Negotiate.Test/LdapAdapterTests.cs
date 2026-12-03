@@ -2,10 +2,13 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Buffers.Binary;
+using System.DirectoryServices.Protocols;
 using System.Globalization;
+using System.Reflection;
 using System.Runtime.Versioning;
 using System.Security.Claims;
 using System.Security.Principal;
+using System.Text;
 using Microsoft.AspNetCore.InternalTesting;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -336,5 +339,116 @@ public class LdapAdapterTests
     public void ShouldEmitRoleClaim_HonoursGroupTypeAndOptOutSwitch(string groupTypeValue, bool allowNonSecurityEnabledGroupClaims, bool expected)
     {
         Assert.Equal(expected, LdapAdapter.ShouldEmitRoleClaim(groupTypeValue, allowNonSecurityEnabledGroupClaims));
+    }
+
+    [Fact]
+    public void AddClaimsFromUserEntry_NoMemberOfAttribute_AddsNoRoleClaimsAndCachesEmptyResult()
+    {
+        using var connection = new FakeLdapConnection(dn => throw new InvalidOperationException($"Unexpected LDAP read for '{dn}'."));
+        var settings = CreateSettingsForEntryTests(connection);
+        var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "alice@local.corp")], "Negotiate");
+
+        // A user who is only in its primary group has no memberOf attribute at all.
+        var userEntry = CreateEntry("CN=alice,DC=local,DC=corp", memberOf: null, groupType: null);
+
+        LdapAdapter.AddClaimsFromUserEntry(settings, identity, userEntry, "alice@local.corp", identitySid: null, "alice@local.corp", "dc=local,dc=corp", NullLogger.Instance);
+
+        Assert.DoesNotContain(identity.Claims, c => c.Type == identity.RoleClaimType);
+        Assert.True(settings.ClaimsCache.TryGetValue<IEnumerable<string>>("alice@local.corp", out var cachedClaims));
+        Assert.Empty(cachedClaims);
+    }
+
+    [Fact]
+    public void AddClaimsFromUserEntry_WithMemberOfAttribute_AddsAndCachesGroupClaims()
+    {
+        using var connection = new FakeLdapConnection(dn =>
+        {
+            Assert.Equal("CN=Engineers,DC=local,DC=corp", dn);
+            return CreateResponse(CreateEntry(dn, memberOf: null, groupType: "-2147483646"));
+        });
+        var settings = CreateSettingsForEntryTests(connection);
+        var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "alice@local.corp")], "Negotiate");
+        var userEntry = CreateEntry("CN=alice,DC=local,DC=corp", memberOf: "CN=Engineers,DC=local,DC=corp", groupType: null);
+
+        LdapAdapter.AddClaimsFromUserEntry(settings, identity, userEntry, "alice@local.corp", identitySid: null, "alice@local.corp", "dc=local,dc=corp", NullLogger.Instance);
+
+        var roleClaims = identity.Claims
+            .Where(c => c.Type == identity.RoleClaimType)
+            .Select(c => c.Value)
+            .ToArray();
+        Assert.Equal(new[] { "Engineers" }, roleClaims);
+        Assert.True(settings.ClaimsCache.TryGetValue<IEnumerable<string>>("alice@local.corp", out var cachedClaims));
+        Assert.Equal(new[] { "Engineers" }, cachedClaims);
+    }
+
+    private static LdapSettings CreateSettingsForEntryTests(LdapConnection connection)
+    {
+        var settings = new LdapSettings
+        {
+            EnableLdapClaimResolution = true,
+            Domain = "local.corp",
+            LdapConnection = connection,
+        };
+        settings.ClaimsCache = new MemoryCache(new MemoryCacheOptions { SizeLimit = settings.ClaimsCacheSize });
+        return settings;
+    }
+
+    private sealed class FakeLdapConnection : LdapConnection
+    {
+        private readonly Func<string, SearchResponse> _read;
+
+        public FakeLdapConnection(Func<string, SearchResponse> read)
+            : base(new LdapDirectoryIdentifier("unused.invalid"))
+        {
+            _read = read;
+        }
+
+        public override DirectoryResponse SendRequest(DirectoryRequest request)
+            => _read(((SearchRequest)request).DistinguishedName);
+    }
+
+    // The LDAP result types only have internal constructors, so they are built reflectively.
+    private static SearchResultEntry CreateEntry(string distinguishedName, string memberOf, string groupType)
+    {
+        const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+
+        var attributes = (SearchResultAttributeCollection)Activator.CreateInstance(
+            typeof(SearchResultAttributeCollection), NonPublicInstance, null, null, null);
+        var addAttribute = typeof(SearchResultAttributeCollection).GetMethod("Add", NonPublicInstance);
+
+        if (groupType != null)
+        {
+            addAttribute.Invoke(attributes, new object[] { "groupType", new DirectoryAttribute("groupType", groupType) });
+        }
+
+        if (memberOf != null)
+        {
+            addAttribute.Invoke(attributes, new object[] { "memberof", new DirectoryAttribute("memberof", Encoding.UTF8.GetBytes(memberOf)) });
+        }
+
+        return (SearchResultEntry)Activator.CreateInstance(
+            typeof(SearchResultEntry), NonPublicInstance, null, new object[] { distinguishedName, attributes }, null);
+    }
+
+    private static SearchResponse CreateResponse(SearchResultEntry entry)
+    {
+        const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+
+        var entries = (SearchResultEntryCollection)Activator.CreateInstance(
+            typeof(SearchResultEntryCollection), NonPublicInstance, null, null, null);
+        typeof(SearchResultEntryCollection).GetMethod("Add", NonPublicInstance).Invoke(entries, new object[] { entry });
+
+        var constructor = typeof(SearchResponse).GetConstructors(NonPublicInstance)[0];
+        var arguments = constructor.GetParameters()
+            .Select(p => p.ParameterType == typeof(ResultCode) ? (object)ResultCode.Success : null)
+            .ToArray();
+        var response = (SearchResponse)constructor.Invoke(arguments);
+
+        typeof(SearchResponse)
+            .GetProperty("Entries", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+            .GetSetMethod(nonPublic: true)
+            .Invoke(response, new object[] { entries });
+
+        return response;
     }
 }
